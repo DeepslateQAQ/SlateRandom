@@ -20,6 +20,17 @@ contextBridge.exposeInMainWorld('slateDesktop', Object.freeze({
     restoreAll: payload => ipcRenderer.invoke('slate:data-restore', payload),
     saveFile: file => ipcRenderer.invoke('slate:data-file-save', file)
   }),
+  updates: Object.freeze({
+    check: source => ipcRenderer.invoke('slate:update-check', source),
+    install: (source, version) => ipcRenderer.invoke('slate:update-install', source, version),
+    cancel: invoke('slate:update-cancel'),
+    onProgress(callback) {
+      if (typeof callback !== 'function') throw TypeError('An update progress callback is required.');
+      const listener = (_event, progress) => callback(progress);
+      ipcRenderer.on('slate:update-progress', listener);
+      return () => ipcRenderer.removeListener('slate:update-progress', listener);
+    }
+  }),
   speech: Object.freeze({ synthesize: (text, voice) => ipcRenderer.invoke('slate:speech-synthesize', { text, voice }), clearCache: invoke('slate:speech-cache-clear'), cancelPending: invoke('slate:speech-cancel') }),
   dragStart: start => ipcRenderer.invoke('slate:drag-start', start), dragMove: position => ipcRenderer.send('slate:drag-move', position),
   dragEnd: end => ipcRenderer.invoke('slate:drag-end', end),

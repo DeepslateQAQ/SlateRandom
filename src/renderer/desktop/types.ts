@@ -1,4 +1,5 @@
 import type { ClassState } from '../../shared/domain/model';
+import type { UpdateSource } from '../../shared/updates.mjs';
 /** Renderer-only contract. Electron and native APIs stay behind the preload. */
 export type DesktopRole = 'main' | 'ball';
 export type BallSnap = 'none' | 'left' | 'right';
@@ -60,6 +61,9 @@ export type DesktopRestoreOutcome =
   | { status: 'committed'; generation: string }
   | { status: 'pending-recovery'; generation: string; message: string };
 
+export interface UpdateInfo { version: string; notes: string; size: number; available: boolean }
+export interface UpdateProgress { received: number; total: number }
+
 export interface SlateDesktopBridge {
   readonly role: DesktopRole;
   state(): Promise<DesktopState>;
@@ -69,6 +73,12 @@ export interface SlateDesktopBridge {
   quit(): Promise<void>;
   beginQuitConfirmation(): Promise<void>;
   endQuitConfirmation(): Promise<void>;
+  readonly updates?: {
+    check(source: UpdateSource): Promise<UpdateInfo>;
+    install(source: UpdateSource, version: string): Promise<void>;
+    cancel(): Promise<void>;
+    onProgress(callback: (progress: UpdateProgress) => void): () => void;
+  };
   readonly data?: {
     readonly preview: boolean;
     loadClass(): unknown | null;

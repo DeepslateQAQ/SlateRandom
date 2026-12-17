@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { version as packageVersion } from '../../../package.json';
 import brandingBanner from '../../../resources/branding/banner.svg?inline';
 import secrandomLogo from '../../../resources/friends/secrandom.png?inline';
 import iccLogo from '../../../resources/friends/icc.png?inline';
 import type { ApplicationActions } from '../application/controller.js';
+import UpdatePanel from './UpdatePanel.vue';
 
 withDefaults(defineProps<{
   actions?: ApplicationActions;
@@ -16,9 +18,9 @@ const desktop = Boolean(window.slateDesktop);
 const version = ((): string => {
   try {
     const metadata = JSON.parse(document.getElementById('buildMetadata')?.textContent || 'null');
-    return typeof metadata?.appVersion === 'string' ? metadata.appVersion : '1.0.0';
+    return typeof metadata?.appVersion === 'string' ? metadata.appVersion : packageVersion;
   } catch {
-    return '1.0.0';
+    return packageVersion;
   }
 })();
 </script>
@@ -28,6 +30,7 @@ const version = ((): string => {
     <img class="about-banner" :src="brandingBanner" alt="">
     <div class="about-brand"><span class="material-icon" aria-hidden="true">shuffle</span><div><h2>SlateRandom 岩选 <span class="edition-badge" v-if="!desktop">LITE</span></h2><p>更好玩好用的随机抽选</p></div></div>
     <dl class="about-details"><div><dt>版本</dt><dd>{{ version }}</dd></div><div><dt>作者</dt><dd><a href="https://github.com/DeepslateQAQ" target="_blank" rel="noopener noreferrer">DeepslateQAQ</a></dd></div><div><dt>开源许可</dt><dd>GPL-3.0-or-later</dd></div><div><dt>应用框架</dt><dd>{{ desktop ? 'Vue · TypeScript · Electron' : 'Vue · TypeScript' }}</dd></div></dl>
+    <UpdatePanel :version="version" :busy="busy" :recovery-required="recoveryRequired" />
     <article class="settings-info-section about-friends">
       <h3>友情链接</h3>
       <p>如果对岩选不够满意，您也可以尝试：</p>

@@ -18,6 +18,8 @@ const { needsOnboarding } = require('./onboarding.cjs');
 const { installDataService } = require('./data-service.cjs');
 const { createZOrderKeeper } = require('./z-order.cjs');
 const { createEdgeTtsService } = require('./edge-tts.cjs');
+const { createUpdateService } = require('./updates.cjs');
+const { launchInstaller, cleanPreviousUpdater } = require('./update-install.cjs');
 const { createBallDrag } = require('./ball-drag.cjs');
 const { parseDrawRequest, hasDrawProtocolScheme } = require('./draw-protocol.cjs');
 const { parseAppProtocol, encodeAppCommand, decodeAppCommand, hasAppProtocolScheme } = require('./app-protocol.cjs');
@@ -101,6 +103,7 @@ const protocolRegistration = createProtocolRegistration({
 const windowReady = new WeakMap(), windowIdentity = new WeakMap();
 let main, ball, native = { elevated: false, uiAccess: false }, snap = 'none', confirming = false;
 let quitting = false, pendingSettings = false, opacityRun = 0, ballRun = 0, nativeError = store.warning, windowsReady = false;
+let pendingInstall = null;
 let renderingSession = null, handoffAccepted = false;
 let tray = null, trayMenu = null, mainConfirming = false;
 let zOrderKeeper = null;
@@ -274,6 +277,13 @@ async function replaceInstance(uiAccess, showMain, protocolDraw = false, appComm
   } finally { if (handoff) await handoff.dispose(); }
 }
 async function start() {
+  const cleanup = flag('--slate-updater-cleanup');
+  if (cleanup && app.isPackaged && process.platform === 'win32') {
+    void cleanPreviousUpdater(cleanup).catch(error => log('updater-cleanup-failed', { code: error.code }));
+    if (process.argv.includes('--slate-updater-rollback')) {
+      await dialog.showMessageBox({ type: 'warning', title: 'SlateRandom 岩选', message: '更新未完成，已恢复原版本。请关闭占用程序文件的应用后重试。' });
+    }
+  }
   if (bootstrapError) throw bootstrapError;
   native = await privilege.getStatus();
   log('token-status', { available: native.available, elevated: native.elevated, uiAccess: native.uiAccess, error: native.error });
@@ -677,7 +687,7 @@ function animateBall(next) {
     if (progress<1) setTimeout(frame,16);else { store.position(next);resolve(); } };frame(); });
 }
 async function updateSettings(patch) {
-  if (pendingSettings) return state();
+  if (pendingInstall || pendingSettings) return state();
   const previous = { ...settings };
   pendingSettings = true;nativeError = null;
   try {
@@ -718,7 +728,54 @@ async function updateSettings(patch) {
   }
   return state();
 }
+function registerUpdateIpc() {
+  let service, candidate = null;
+  function updateWindow(event) {
+    const win = trusted(event, 'main');
+    if (isPreview(event)) throw Error('交接预览不可更新应用。');
+    return win;
+  }
+  function cancel() {
+    pendingInstall?.abort();
+    service?.cancel();
+  }
+  app.once('before-quit', cancel);
+  ipcMain.handle('slate:update-cancel', event => { updateWindow(event); cancel(); });
+  ipcMain.handle('slate:update-check', async (event, source) => {
+    updateWindow(event);
+    if (pendingInstall || quitting) throw Error('更新正在进行中。');
+    service ??= createUpdateService({ version: app.getVersion(), arch: process.arch });
+    candidate = null;
+    const result = await service.check(source);
+    if (result.available) candidate = { source, version: result.version };
+    return result;
+  });
+  ipcMain.handle('slate:update-install', async (event, source, version) => {
+    const win = updateWindow(event);
+    if (!app.isPackaged || process.platform !== 'win32' || qaMode || qaData) throw Error('请在正式 Windows 桌面版中安装更新。');
+    if (!candidate || candidate.source !== source || candidate.version !== version) throw Error('请重新检查更新。');
+    if (pendingInstall || pendingSettings || quitting) throw Error('请等待当前操作完成后重试。');
+    const controller = new AbortController();
+    pendingInstall = controller;
+    try {
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question', title: '更新 SlateRandom 岩选', message: `下载并安装 ${candidate.version}？`,
+        detail: '校验通过后，岩选将自动退出并重新启动。程序旁的 data 文件夹会保留，请先保存正在编辑的内容。',
+        buttons: ['下载并安装', '取消'], defaultId: 1, cancelId: 1
+      });
+      if (response !== 0 || controller.signal.aborted) throw Error('已取消更新。');
+      const download = await service.download(source, version, progress => {
+        if (!win.isDestroyed()) win.webContents.send('slate:update-progress', progress);
+      });
+      await launchInstaller(download, controller.signal);
+      log('update-prepared', { version });
+      quitting = true;
+      app.quit();
+    } finally { pendingInstall = null; }
+  });
+}
 function registerIpc() {
+  registerUpdateIpc();
   const handle=(channel,role,callback)=>ipcMain.handle(channel,(event,...args)=>{trusted(event,role);return callback(...args);});
   handle('slate:state',null,state);
   ipcMain.handle('slate:settings', (event, patch) => {

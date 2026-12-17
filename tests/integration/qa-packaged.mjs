@@ -58,6 +58,8 @@ try{foreach($entry in $zip.Entries){$target=[IO.Path]::GetFullPath([IO.Path]::Co
   check('发布包包含主进程、sandbox preload、便携数据、计划任务定义模块与桌面 TTS 运行时', ['src/main/main.cjs', 'src/main/edge-tts.cjs', 'src/preload/preload.cjs', 'src/main/portable-data.cjs', 'src/main/portable-location.cjs', 'src/main/windows/task-definition.cjs', 'node_modules/node-edge-tts/dist/edge-tts.js', 'node_modules/ws/index.js', 'node_modules/https-proxy-agent/dist/index.js'].every(name => files.includes('/' + name)));
   check('发布包不携带回归名单、工作区、原生源码、构建证明或开发测试代码', !files.some(name => /(?:^|\/)(?:qa-output|frontend|tests|src\/native|build|\.migration-baseline|proofs?)(?:\/|$)/.test(name) || /\.test\.[cm]?[jt]s$/.test(name)));
   check('Windows 辅助程序独立放在 ASAR 外且与本次源码构建一致', sha(await readFile(path.join(release, 'resources/windows/SlateRandom.Privileges.exe'))) === sha(await readFile(path.join(root, 'build/windows/SlateRandom.Privileges.exe'))));
+  check('更新程序与本次构建一致，签名验证模块已打包', files.includes('/src/shared/updates.mjs') &&
+    sha(await readFile(path.join(release, 'resources/windows/SlateRandom.Updater.exe'))) === sha(await readFile(path.join(root, 'build/windows/SlateRandom.Updater.exe'))));
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE; delete env.SLATE_DEV_URL;
   child = spawn(path.join(release, 'SlateRandom.exe'), ['--slate-qa', '--slate-hidden', '--slate-user-data=' + path.join(profile, 'user-data'), '--remote-debugging-port=0'], { cwd: release, windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', value => { log += value; }); child.stderr.on('data', value => { log += value; });
@@ -91,12 +93,13 @@ try{foreach($entry in $zip.Entries){$target=[IO.Path]::GetFullPath([IO.Path]::Co
   // A brand-new packaged profile opens the first-run flow; skipping it once leaves
   // the empty roster the rest of this suite checks.
   const firstRunOpened = await evaluate(() => document.getElementById('onboardingDialog')?.open === true);
-  await wait(() => evaluate(() => { const skip = document.getElementById('onboardingSkipBtn'); return !!skip && !skip.disabled; }), 'first-run flow ready');
+  await wait(() => evaluate(() => { const skip = document.getElementById('onboardingSkipBtn'); return !!skip && !skip.disabled; }));
   await evaluate(() => document.getElementById('onboardingSkipBtn').click());
   await wait(() => evaluate(() => document.getElementById('onboardingDialog').open === false));
   check('实际发布包首次启动进入首次引导并可直接跳过', firstRunOpened && await evaluate(() => !document.getElementById('onboardingDialog').open && !!document.getElementById('drawBtn')));
   check('实际打包主页面启用隔离桥接且默认空名单', await evaluate(() => window.slateDesktop.role === 'main' && typeof window.require === 'undefined' && typeof window.process === 'undefined' && document.querySelectorAll('[data-live-student]').length === 0));
   check('实际发布主进程已加载桌面 TTS 服务并拒绝无效输入', await evaluate(() => slateDesktop.speech.synthesize('', '茉莉').then(() => false, error => String(error?.message || error).includes('姓名文本无效'))));
+  check('打包版更新服务拒绝自定义下载源', await evaluate(() => slateDesktop.updates.check('file:///').then(() => false, error => /更新源|镜像源/.test(error.message))));
   const portableInfo=await evaluate(()=>slateDesktop.data.info());
   check('发布包使用显式隔离便携目录，不读取测试外名单',path.resolve(portableInfo.directory)===path.resolve(profile,'user-data')&&portableInfo.portable===true);
   const state = await evaluate(() => slateDesktop.state());

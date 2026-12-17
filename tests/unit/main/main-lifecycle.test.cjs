@@ -19,6 +19,7 @@ function harness(options = {}) {
   const paths = new Map(), sessions = [];
   const app = Object.assign(new EventEmitter(), {
     isPackaged: options.packaged === true, commandLine: { appendSwitch() {} },
+    getVersion: () => '1.1.1',
     setName() {}, setAppUserModelId() {}, setPath(name, value) { paths.set(name, value); }, getPath: name => paths.get(name) || '/mock/data',
     requestSingleInstanceLock: () => true, releaseSingleInstanceLock() {}, whenReady: () => appReady.promise,
     quit() { effects.push('quit'); }, exit(code) { effects.push(['exit', code]); }, disableHardwareAcceleration() {}
@@ -71,6 +72,7 @@ function harness(options = {}) {
   const mocks = {
     electron: { app, BrowserWindow: Window, ipcMain: { handle: (id, fn) => handlers.set(id, fn), on: (id, fn) => listeners.set(id, fn) }, screen,
       dialog: { showErrorBox() {}, async showSaveDialog() { throw Error('unexpected file dialog'); },
+        async showMessageBox() { effects.push('confirm-update'); return { response: options.confirmUpdate ? 0 : 1 }; },
         async showOpenDialog() {
           if (options.openDialog) return await options.openDialog();
           return options.dialogResult ?? (() => { throw Error('unexpected file dialog'); })();
@@ -86,6 +88,8 @@ function harness(options = {}) {
       } },
     './settings.cjs': { createSettingsStore: () => store, patchSettings },
     './privileges.cjs': { createPrivilegeService: config => { if (config?.baseArgs) privilegeArgs.push(config.baseArgs); return privilege; } },
+    './updates.cjs': { createUpdateService: () => options.updates },
+    './update-install.cjs': { launchInstaller: options.installUpdate },
     './handoff.cjs': options.handoff || {
       createParentHandoff: async () => ({ args: [], waitForChild: async () => {}, dispose: async () => {} }),
       connectChildHandoff: () => ({ dispose() {}, async handover({ show }) { await show(); return { profileOwnerPid: 99 }; } })
@@ -112,6 +116,7 @@ function harness(options = {}) {
   const module = { exports: {} };
   const process = { argv: ['node', entry, ...(options.args || [])], env: options.devUrl === undefined ? {} : { SLATE_DEV_URL: options.devUrl },
     execPath: '/mock/electron', resourcesPath: '/mock/resources', pid: 42,
+    platform: options.platform, arch: 'x64',
     kill(pid) {
       if (options.parentAlive?.(pid)) return true;
       throw Object.assign(Error('parent exited'), { code: 'ESRCH' });
@@ -238,6 +243,8 @@ test('preview identity survives URL edits and replacement persistent windows los
     const event = ctx.event(preview, url);
     assert.deepEqual(ctx.sync('slate:data-load', event), { ok: true, value: null });
     assert.throws(() => ctx.invoke('slate:settings', event, { uac: true }), /预览/);
+    await assert.rejects(ctx.invoke('slate:update-check', event, 'github'), /预览/);
+    await assert.rejects(ctx.invoke('slate:update-install', event, 'github', '1.1.2'), /预览/);
     await assert.rejects(ctx.invoke('slate:data-credentials-read', event, 'vision'), /预览/);
   }
   ctx.app.emit('second-instance');
@@ -260,10 +267,46 @@ test('main IPC rejects ball, subframe and foreign-origin attempts before data or
   const { main, ball } = ctx.api.getWindows();
   for (const event of [ctx.event(ball), { sender: main.webContents, senderFrame: { url: main.webContents.getURL() } }]) {
     assert.throws(() => ctx.invoke('slate:settings', event, { autostart: true }), /不允许|主页面/);
+    await assert.rejects(ctx.invoke('slate:update-check', event, 'github'), /不允许|主页面/);
+    await assert.rejects(ctx.invoke('slate:update-install', event, 'github', '1.1.2'), /不允许|主页面/);
     await assert.rejects(ctx.invoke('slate:data-credentials-read', event, 'vision'), /不允许|主页面/);
   }
   assert.throws(() => ctx.invoke('slate:settings', ctx.event(main, 'http://localhost:5173/'), {}), /来源/);
   assert.deepEqual(ctx.effects, []);
+});
+
+test('updates need the checked source, version and native consent before downloading', async () => {
+  const updates = {
+    async check() { return { version: '1.1.2', available: true }; },
+    async download() { assert.fail('unconfirmed download'); }
+  };
+  const ctx = harness({ packaged: true, platform: 'win32', updates });ctx.start();await until(() => ctx.api.isReady());
+  const install = (source, version) => ctx.invoke('slate:update-install', ctx.event(), source, version);
+  await assert.rejects(install('github', '1.1.2'), /重新检查/);
+  await ctx.invoke('slate:update-check', ctx.event(), 'github');
+  await assert.rejects(install('ghfast.top', '1.1.2'), /重新检查/);
+  await assert.rejects(install('github', '1.1.3'), /重新检查/);
+  await assert.rejects(install('github', '1.1.2'), /已取消/);
+  assert.deepEqual(ctx.effects, ['confirm-update']);
+});
+
+test('only a prepared updater may exit the running app and overlapping installs are refused', async () => {
+  const ready = deferred();
+  let attempts = 0;
+  const updates = {
+    async check() { return { version: '1.1.2', available: true }; },
+    async download() { if (++attempts === 1) throw Error('校验失败'); return { zipPath: '/private/update.zip' }; }
+  };
+  const ctx = harness({ packaged: true, platform: 'win32', updates, confirmUpdate: true,
+    installUpdate: () => ready.promise });ctx.start();await until(() => ctx.api.isReady());
+  const install = () => ctx.invoke('slate:update-install', ctx.event(), 'github', '1.1.2');
+  await ctx.invoke('slate:update-check', ctx.event(), 'github');
+  await assert.rejects(install(), /校验失败/);
+  const pending = install();await until(() => attempts === 2);
+  await assert.rejects(install(), /当前操作/);
+  assert.equal(ctx.effects.includes('quit'), false);
+  ready.resolve();await pending;
+  assert.deepEqual(ctx.effects, ['confirm-update', 'confirm-update', 'quit']);
 });
 
 test('main settings returns DesktopState and restores startup after failed preference publication', async () => {

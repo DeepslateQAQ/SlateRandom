@@ -13,31 +13,34 @@ const requestedArch = process.argv.find(value => value.startsWith('--arch='))?.s
 if (!['x64', 'arm64'].includes(requestedArch)) throw new Error('Unsupported Windows helper architecture: ' + requestedArch);
 const helperArch = requestedArch === 'arm64' ? 'anycpu' : 'x64';
 const output = path.join(root, `build/windows/SlateRandom.Privileges${requestedArch === 'x64' ? '' : '-arm64'}.exe`);
+const updater = path.join(root, 'build/windows/SlateRandom.Updater.exe');
 
 if (process.platform !== 'win32') throw new Error('Build the Windows helper on Windows with the .NET Framework C# compiler.');
 const windowsDirectory = process.env.SystemRoot || 'C:\\Windows';
 const compiler = path.join(windowsDirectory, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
 await access(compiler).catch(() => { throw new Error('The .NET Framework 4.x C# compiler is missing. Install .NET Framework build tools.'); });
 await mkdir(path.dirname(output), { recursive: true });
-const args = ['/nologo', '/target:exe', `/platform:${helperArch}`, '/optimize+', '/deterministic+', '/debug-', '/utf8output', '/reference:System.Web.Extensions.dll', `/win32manifest:${manifest}`, `/out:${output}`, source];
-// Framework's inbox compiler may predate /deterministic; retry that flag only.
-let result;
-try { result = await run(compiler, args, { windowsHide: true, maxBuffer: 1024 * 1024 }); }
-catch (error) {
-  if (!String(error.stdout || error.stderr).includes('deterministic')) throw error;
-  result = await run(compiler, args.filter(value => value !== '/deterministic+'), { windowsHide: true, maxBuffer: 1024 * 1024 });
+async function compile(input, destination, platform, ...options) {
+  const args = ['/nologo', '/target:exe', `/platform:${platform}`, '/optimize+', '/deterministic+', '/debug-', '/codepage:65001', '/utf8output', ...options, `/out:${destination}`, input];
+  const runCompiler = flags => run(compiler, flags, { windowsHide: true, maxBuffer: 1024 * 1024 });
+  // Framework's inbox compiler may predate /deterministic; retry that flag only.
+  const result = await runCompiler(args).catch(error => {
+    if (!String(error.stdout || error.stderr).includes('deterministic')) throw error;
+    return runCompiler(args.filter(value => value !== '/deterministic+'));
+  });
+  if (result.stdout.trim()) process.stdout.write(result.stdout);
+  return readFile(destination);
 }
-if (result.stdout.trim()) process.stdout.write(result.stdout);
-const bytes = await readFile(output);
-if (requestedArch === 'arm64') {
-  if (bytes.length < 0x40 || bytes.toString('ascii', 0, 2) !== 'MZ') throw new Error('ARM64 helper is not a PE executable.');
+
+function requireAnyCpu(bytes) {
+  if (bytes.length < 0x40 || bytes.toString('ascii', 0, 2) !== 'MZ') throw new Error('Windows helper is not a PE executable.');
   const peOffset = bytes.readUInt32LE(0x3c);
-  if (peOffset + 0x18 > bytes.length || bytes.readUInt32LE(peOffset) !== 0x00004550) throw new Error('ARM64 helper has an invalid PE header.');
+  if (peOffset + 0x18 > bytes.length || bytes.readUInt32LE(peOffset) !== 0x00004550) throw new Error('Windows helper has an invalid PE header.');
   const optional = peOffset + 24;
   const magic = bytes.readUInt16LE(optional);
   const dataDirectory = optional + (magic === 0x20b ? 112 : 96);
   const cliRva = bytes.readUInt32LE(dataDirectory + 14 * 8);
-  if (!cliRva) throw new Error('ARM64 helper has no CLR header.');
+  if (!cliRva) throw new Error('Windows helper has no CLR header.');
   const sectionCount = bytes.readUInt16LE(peOffset + 6);
   const sectionTable = optional + bytes.readUInt16LE(peOffset + 20);
   let cliOffset;
@@ -50,9 +53,16 @@ if (requestedArch === 'arm64') {
       break;
     }
   }
-  if (!cliOffset || cliOffset + 20 > bytes.length) throw new Error('ARM64 helper CLR header is invalid.');
+  if (!cliOffset || cliOffset + 20 > bytes.length) throw new Error('Windows helper CLR header is invalid.');
   const flags = bytes.readUInt32LE(cliOffset + 16);
-  if (!(flags & 1) || (flags & 0x20000)) throw new Error('ARM64 helper is not a runnable AnyCPU IL assembly.');
+  if (!(flags & 1) || (flags & 0x20002)) throw new Error('Windows helper is not a runnable AnyCPU IL assembly.');
+}
+
+const updaterBytes = await compile(path.join(root, 'src/native/windows/SlateRandom.Updater.cs'), updater, 'anycpu', '/reference:System.IO.Compression.dll');
+requireAnyCpu(updaterBytes);
+const bytes = await compile(source, output, helperArch, '/reference:System.Web.Extensions.dll', `/win32manifest:${manifest}`);
+if (requestedArch === 'arm64') {
+  requireAnyCpu(bytes);
   const manifestText = await readFile(manifest, 'utf8');
   if (!manifestText.includes('processorArchitecture="*"')) throw new Error('ARM64 helper manifest is not architecture-neutral.');
 }
@@ -60,3 +70,4 @@ const proof = { runtime: '.NET Framework 4.x', architecture: requestedArch, help
 await writeFile(path.join(root, 'build/windows', `build-info-${requestedArch}.json`), JSON.stringify(proof, null, 2) + '\n', 'utf8');
 if (requestedArch === 'x64') await writeFile(path.join(root, 'build/windows/build-info.json'), JSON.stringify(proof, null, 2) + '\n', 'utf8');
 process.stdout.write(`Windows helper built: ${bytes.length} bytes, SHA256 ${proof.sha256}\n`);
+process.stdout.write(`Windows updater built: ${updaterBytes.length} bytes, AnyCPU\n`);

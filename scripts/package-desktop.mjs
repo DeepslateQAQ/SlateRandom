@@ -11,6 +11,7 @@ const requestedArch = process.argv.find(value => value.startsWith('--arch='))?.s
 if (!['x64', 'arm64'].includes(requestedArch)) throw new Error('Unsupported Windows architecture: ' + requestedArch);
 const expectedOutput = path.resolve(release, `SlateRandom-win32-${requestedArch}`);
 const helper = path.join(root, 'build/windows', `SlateRandom.Privileges${requestedArch === 'x64' ? '' : '-arm64'}.exe`);
+const updater = path.join(root, 'build/windows/SlateRandom.Updater.exe');
 const skipBuild = process.argv.includes('--skip-build');
 const pkg = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
 function run(command, args, options = {}) {
@@ -30,6 +31,7 @@ for (const file of ['dist/index.html', 'src/main/main.cjs', 'src/preload/preload
   await access(path.join(root, file));
 }
 await access(helper);
+await access(updater);
 await mkdir(release, { recursive: true });
 const staging = await mkdtemp(path.join(root, '.desktop-stage-'));
 const appDir = path.join(staging, 'app');
@@ -47,7 +49,7 @@ try {
   await cp(path.join(root, 'src/main'), path.join(appDir, 'src/main'), {
     recursive: true, filter: async source => (await stat(source)).isDirectory() || (source.endsWith('.cjs') && !source.endsWith('.test.cjs')),
   });
-  for (const file of ['src/preload/preload.cjs', 'src/shared/domain/engine.js']) {
+  for (const file of ['src/preload/preload.cjs', 'src/shared/domain/engine.js', 'src/shared/updates.mjs']) {
     await mkdir(path.dirname(path.join(appDir, file)), { recursive: true });
     await cp(path.join(root, file), path.join(appDir, file));
   }
@@ -79,6 +81,7 @@ try {
     await cp(path.join(root, 'resources', file.startsWith('SheetJS') ? 'vendor' : 'fonts', file), path.join(appDir, 'licenses', file));
   }
   await cp(helper, path.join(helperDir, 'SlateRandom.Privileges.exe'));
+  await cp(updater, path.join(helperDir, 'SlateRandom.Updater.exe'));
   const output = await packager({
     dir: appDir, out: release, name: 'SlateRandom', executableName: 'SlateRandom',
     platform: 'win32', arch: requestedArch, electronVersion: pkg.devDependencies.electron,
