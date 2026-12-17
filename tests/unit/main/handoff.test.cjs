@@ -5,8 +5,12 @@ const assert = require('node:assert/strict');
 const net = require('node:net');
 const fs = require('node:fs/promises');
 const { once } = require('node:events');
+const { randomUUID } = require('node:crypto');
+const os = require('node:os');
+const path = require('node:path');
 const { createParentHandoff, connectChildHandoff } = require('../../../src/main/handoff.cjs');
 
+const childPid = process.pid + 1;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const hasCode = code => error => error?.code === code;
 
@@ -24,7 +28,7 @@ async function parentFor(t, callbacks = {}) {
 }
 
 function childFor(t, parent, options = {}) {
-  const child = connectChildHandoff({ pipe: parent.pipe, token: parent.token, processId: 12345, timeoutMs: 800, ...options });
+  const child = connectChildHandoff({ pipe: parent.pipe, token: parent.token, processId: childPid, timeoutMs: 800, ...options });
   t.after(() => child.dispose());
   return child;
 }
@@ -54,7 +58,7 @@ async function rawPeer(t, parent) {
   });
   return {
     socket, messages,
-    send(message) { socket.write(JSON.stringify({ token: parent.token, processId: 12345, ...message }) + '\n'); },
+    send(message) { socket.write(JSON.stringify({ token: parent.token, processId: childPid, ...message }) + '\n'); },
     wait(type) {
       const previous = messages.find(message => message.type === type);
       if (previous) return Promise.resolve(previous);
@@ -78,17 +82,50 @@ test('real authenticated handoff retains the original lock until renderer readin
   });
   await pause(30);
   assert.deepEqual(events, [], 'an authenticated early-ready child cannot release the old lock before Windows verifies its PID');
-  const result = await parent.waitForChild(12345);
-  assert.deepEqual(result, { processId: 12345, shown: true });
-  assert.deepEqual(await shown, result);
+  const result = await parent.waitForChild(childPid);
+  assert.deepEqual(result, { processId: childPid, shown: true });
+  assert.deepEqual(await shown, { ...result, profileOwnerPid: process.pid });
   assert.deepEqual(events, ['release', 'child-acquire', 'show-start', 'show-complete']);
   assert.deepEqual(await parent.dispose(), { succeeded: true });
   if (process.platform !== 'win32') await assert.rejects(fs.access(parent.pipe), { code: 'ENOENT' });
 });
 
+test('only an explicitly unused profile clears the owner for the accepted child', async t => {
+  for (const [profileUnused, profileOwnerPid] of [[true, null], ['true', process.pid]]) {
+    const { parent } = await parentFor(t, { profileUnused });
+    const child = childFor(t, parent);
+    const wait = parent.waitForChild(childPid);
+    const shown = await child.handover({ acquireLock: () => true, show() {} });
+    assert.deepEqual(await wait, { processId: childPid, shown: true });
+    assert.deepEqual(shown, { processId: childPid, shown: true, profileOwnerPid });
+  }
+});
+
+test('a missing, malformed or self-referential profile owner rejects commit before acquiring or showing', async t => {
+  const name = 'slate-random-' + randomUUID();
+  const pipe = process.platform === 'win32' ? '\\\\.\\pipe\\' + name : path.join(os.tmpdir(), name);
+  const token = 'a'.repeat(64);
+  const server = net.createServer();
+  server.listen(pipe);
+  await once(server, 'listening');
+  t.after(() => server.close());
+  for (const profileOwnerPid of [undefined, 0, -1, 1.5, '42', childPid]) {
+    server.once('connection', socket => {
+      socket.once('data', () => {
+        socket.write(JSON.stringify({ type: 'commit', token, processId: childPid, profileOwnerPid }) + '\n');
+      });
+    });
+    const child = childFor(t, { pipe, token });
+    await assert.rejects(child.handover({
+      acquireLock() { assert.fail('invalid profile owner reached lock acquisition'); },
+      show() { assert.fail('invalid profile owner showed a window'); }
+    }), hasCode('HANDOFF_PROTOCOL'));
+  }
+});
+
 test('an incorrect nonce cannot release the original lock or consume the valid child slot', async t => {
   const { parent, events } = await parentFor(t);
-  const wait = parent.waitForChild(12345);
+  const wait = parent.waitForChild(childPid);
   const impostor = childFor(t, parent, { token: 'f'.repeat(64) });
   await assert.rejects(impostor.handover({ acquireLock() { assert.fail('unauthenticated peer acquired a lock'); }, show() { assert.fail('unauthenticated peer showed a window'); } }), hasCode('HANDOFF_AUTH'));
   assert.deepEqual(events, []);
@@ -101,8 +138,8 @@ test('an incorrect nonce cannot release the original lock or consume the valid c
 
 test('a nonce-authenticated child with the wrong PID is rejected before any lock release', async t => {
   const { parent, events } = await parentFor(t);
-  const child = childFor(t, parent, { processId: 67890 });
-  const wait = parent.waitForChild(12345);
+  const child = childFor(t, parent, { processId: childPid + 1 });
+  const wait = parent.waitForChild(childPid);
   const shown = child.handover({ acquireLock() { assert.fail('wrong PID reached commit'); }, show() {} });
   await assert.rejects(wait, hasCode('HANDOFF_PID_MISMATCH'));
   await assert.rejects(shown, hasCode('HANDOFF_PID_MISMATCH'));
@@ -112,7 +149,7 @@ test('a nonce-authenticated child with the wrong PID is rejected before any lock
 test('a connected child that never declares renderer readiness times out without releasing the original lock', async t => {
   const { parent, events } = await parentFor(t, { timeoutMs: 50 });
   await rawPeer(t, parent);
-  await assert.rejects(parent.waitForChild(12345), hasCode('HANDOFF_TIMEOUT'));
+  await assert.rejects(parent.waitForChild(childPid), hasCode('HANDOFF_TIMEOUT'));
   assert.deepEqual(events, []);
 });
 
@@ -124,7 +161,7 @@ test('show failure after commit rejects both sides and restores the original loc
     acquireLock() { events.push('restore-attempt'); if (owner) return false; owner = 'parent'; return true; }
   });
   const child = childFor(t, parent);
-  const wait = parent.waitForChild(12345);
+  const wait = parent.waitForChild(childPid);
   const shown = child.handover({
     acquireLock() { assert.equal(owner, null); owner = 'child'; return true; },
     show() { throw Error('renderer failed to present'); }
@@ -142,7 +179,7 @@ test('show failure after commit rejects both sides and restores the original loc
 test('an unavailable child lock skips show and causes original-lock recovery', async t => {
   const { parent, events } = await parentFor(t);
   const child = childFor(t, parent);
-  const wait = parent.waitForChild(12345);
+  const wait = parent.waitForChild(childPid);
   const shown = child.handover({ acquireLock: () => false, show() { assert.fail('show ran without the lock'); } });
   await assert.rejects(wait, hasCode('HANDOFF_LOCK_UNAVAILABLE'));
   await assert.rejects(shown, hasCode('HANDOFF_LOCK_UNAVAILABLE'));
@@ -152,7 +189,7 @@ test('an unavailable child lock skips show and causes original-lock recovery', a
 test('a child disconnecting after commit restores the original lock and never reports success', async t => {
   const { parent, events } = await parentFor(t);
   const peer = await rawPeer(t, parent);
-  const wait = parent.waitForChild(12345);
+  const wait = parent.waitForChild(childPid);
   peer.send({ type: 'ready' });
   await peer.wait('commit');
   peer.socket.destroy();
@@ -167,14 +204,14 @@ test('a child disconnecting before Windows returns its PID cannot trigger lock r
   await pause(20);
   peer.socket.destroy();
   await pause(20);
-  await assert.rejects(parent.waitForChild(12345), hasCode('HANDOFF_DISCONNECTED'));
+  await assert.rejects(parent.waitForChild(childPid), hasCode('HANDOFF_DISCONNECTED'));
   assert.deepEqual(events, []);
 });
 
 test('a late shown message after timeout cannot complete or reverse an aborted handoff', async t => {
   const { parent, events } = await parentFor(t, { timeoutMs: 70 });
   const peer = await rawPeer(t, parent);
-  const wait = parent.waitForChild(12345);
+  const wait = parent.waitForChild(childPid);
   peer.send({ type: 'ready' });
   await peer.wait('commit');
   await assert.rejects(wait, hasCode('HANDOFF_TIMEOUT'));
@@ -188,7 +225,7 @@ test('a late shown message after timeout cannot complete or reverse an aborted h
 test('an original-lock recovery failure is explicit and retains the original failure code', async t => {
   const { parent } = await parentFor(t, { recoveryTimeoutMs: 40, acquireLock: () => false });
   const child = childFor(t, parent);
-  const wait = parent.waitForChild(12345);
+  const wait = parent.waitForChild(childPid);
   const shown = child.handover({ acquireLock: () => true, show() { throw Error('no desktop'); } });
   await assert.rejects(shown, hasCode('HANDOFF_SHOW_FAILED'));
   await assert.rejects(wait, error => error.code === 'HANDOFF_RECOVERY_FAILED' && error.originalCode === 'HANDOFF_SHOW_FAILED' && /restore its application lock/.test(error.message));
@@ -202,7 +239,7 @@ test('timeout during an asynchronous old-lock release waits for release before r
     acquireLock() { events.push('restore'); return true; }
   });
   const child = childFor(t, parent);
-  const wait = parent.waitForChild(12345);
+  const wait = parent.waitForChild(childPid);
   const shown = child.handover({ acquireLock() { assert.fail('a timed-out release sent commit'); }, show() {} });
   await assert.rejects(wait, hasCode('HANDOFF_TIMEOUT'));
   await assert.rejects(shown, hasCode('HANDOFF_TIMEOUT'));
@@ -216,7 +253,7 @@ test('disposal before helper PID verification aborts the child and is idempotent
   await pause(25);
   await parent.dispose();
   await assert.rejects(shown, hasCode('HANDOFF_DISPOSED'));
-  await assert.rejects(parent.waitForChild(12345), hasCode('HANDOFF_DISPOSED'));
+  await assert.rejects(parent.waitForChild(childPid), hasCode('HANDOFF_DISPOSED'));
   assert.deepEqual(await parent.dispose(), { succeeded: false });
   assert.deepEqual(events, []);
 });

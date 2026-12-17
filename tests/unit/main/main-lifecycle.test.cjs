@@ -16,9 +16,10 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 30));
 function harness(options = {}) {
   const appReady = deferred(), status = deferred(), windows = [], ready = new Map(), handlers = new Map(), listeners = new Map(), effects = [], privilegeArgs = [], protocolCalls = [];
   let disk = normalizeSettings(options.settings), writeCount = 0, clock = 0, protocols = null, foreground = null;
+  const paths = new Map(), sessions = [];
   const app = Object.assign(new EventEmitter(), {
     isPackaged: options.packaged === true, commandLine: { appendSwitch() {} },
-    setName() {}, setAppUserModelId() {}, setPath() {}, getPath: () => '/mock/data',
+    setName() {}, setAppUserModelId() {}, setPath(name, value) { paths.set(name, value); }, getPath: name => paths.get(name) || '/mock/data',
     requestSingleInstanceLock: () => true, releaseSingleInstanceLock() {}, whenReady: () => appReady.promise,
     quit() { effects.push('quit'); }, exit(code) { effects.push(['exit', code]); }, disableHardwareAcceleration() {}
   });
@@ -64,7 +65,7 @@ function harness(options = {}) {
     set protocols(value) { protocols = value === null || value === undefined ? null : JSON.parse(JSON.stringify(value)); },
     write(target) { effects.push(['persist', target.autostart]); if (options.writeFailure?.(++writeCount)) throw Error('disk denied'); disk = normalizeSettings(target); }, position() {}
   };
-  const native = { elevated: false, uiAccess: false, available: true };
+  const native = { elevated: false, uiAccess: false, available: true, ...options.native };
   const privilege = { getStatus: () => options.delayedStatus ? status.promise : Promise.resolve(native),
     async requestRelaunch() { effects.push('relaunch'); return options.relaunch || { started: false, cancelled: true }; } };
   const mocks = {
@@ -75,7 +76,7 @@ function harness(options = {}) {
           return options.dialogResult ?? (() => { throw Error('unexpected file dialog'); })();
         } },
       clipboard: { readText: () => options.clipboardText ?? '' },
-      session: { fromPath: () => ({}) }, Tray,
+      session: { fromPath(directory) { const session = { directory }; sessions.push(session); return session; } }, Tray,
       Menu: { buildFromTemplate: value => ({ items: value, getMenuItemById: id => value.find(item => item.id === id) }) },
       shell: { openExternal: async url => { effects.push(['external', url]); } } },
     'node:fs': { mkdirSync() {}, mkdtempSync: () => '/mock/session', rmSync() {},
@@ -85,9 +86,9 @@ function harness(options = {}) {
       } },
     './settings.cjs': { createSettingsStore: () => store, patchSettings },
     './privileges.cjs': { createPrivilegeService: config => { if (config?.baseArgs) privilegeArgs.push(config.baseArgs); return privilege; } },
-    './handoff.cjs': {
+    './handoff.cjs': options.handoff || {
       createParentHandoff: async () => ({ args: [], waitForChild: async () => {}, dispose: async () => {} }),
-      connectChildHandoff: () => ({ dispose() {}, async handover({ show }) { await show(); } })
+      connectChildHandoff: () => ({ dispose() {}, async handover({ show }) { await show(); return { profileOwnerPid: 99 }; } })
     },
     './window-ready.cjs': { waitForWindowReady(win) { const item = deferred(); ready.set(win, item); if (!options.delayedWindows) item.resolve(); return item.promise; } },
     './diagnostics.cjs': { createNativeLog: () => () => {} },
@@ -111,14 +112,17 @@ function harness(options = {}) {
   const module = { exports: {} };
   const process = { argv: ['node', entry, ...(options.args || [])], env: options.devUrl === undefined ? {} : { SLATE_DEV_URL: options.devUrl },
     execPath: '/mock/electron', resourcesPath: '/mock/resources', pid: 42,
-    kill() { throw Object.assign(Error('parent exited'), { code: 'ESRCH' }); }
+    kill(pid) {
+      if (options.parentAlive?.(pid)) return true;
+      throw Object.assign(Error('parent exited'), { code: 'ESRCH' });
+    }
   };
   vm.compileFunction(source, ['require', 'module', '__dirname', '__filename', 'process', 'setTimeout', 'Date'])(id => {
     if (Object.hasOwn(mocks, id)) return mocks[id];
     if (id.startsWith('./')) return require(path.resolve(path.dirname(entry), id));
     return require(id);
   }, module, path.dirname(entry), entry, process, callback => setImmediate(callback), { now: () => clock += 1000 });
-  return { app, screen, windows, ready, effects, privilegeArgs, protocolCalls, store, api: module.exports,
+  return { app, screen, windows, ready, effects, sessions, privilegeArgs, protocolCalls, store, api: module.exports,
     start: () => appReady.resolve(), resolveStatus: () => status.resolve(native),
     focusExternal(value) { foreground = value; }, getForeground: () => foreground,
     event(win = module.exports.getWindows().main, url) {
@@ -186,8 +190,47 @@ test('desktop opens only approved friend and author links in the system browser'
   assert.equal(ctx.effects.filter(effect => effect[0] === 'external').length, allowed.length);
 });
 
+test('cold elevation opens the original profile on the first launch even while the launcher is still alive', async () => {
+  const { createParentHandoff, connectChildHandoff } = require('../../../src/main/handoff.cjs');
+  const childPid = process.pid + 1;
+  const handoff = {
+    createParentHandoff: options => createParentHandoff({ ...options, timeoutMs: 1000 }),
+    connectChildHandoff: options => connectChildHandoff({ ...options, processId: childPid, timeoutMs: 1000 })
+  };
+  const settings = { uac: true, uiAccess: true };
+  const launcher = harness({ settings, handoff, relaunch: { started: true, processId: childPid } });
+  launcher.start();await until(() => launcher.effects.includes('relaunch'));
+  assert.equal(launcher.app.getPath('sessionData'), '/mock/session');
+  const child = harness({ settings, handoff, args: launcher.privilegeArgs.at(-1), parentAlive: () => true });
+  child.start();await until(() => child.api.isReady() && launcher.effects.includes('quit'));
+  assert.deepEqual(launcher.sessions, []);
+  assert.equal(child.app.getPath('sessionData'), '/mock/session');
+  assert.deepEqual(child.sessions, [{ directory: '/mock/browser' }]);
+  const { main, ball } = child.api.getWindows();
+  assert.equal(main.config.webPreferences.session, child.sessions[0]);
+  assert.equal(ball.config.webPreferences.session, child.sessions[0]);
+  assert.equal(ball.isVisible(), true);
+});
+
+test('cancelled, failed and unnecessary elevation all reopen the saved browser profile locally', async () => {
+  for (const options of [{ relaunch: { started: false, cancelled: true } }, { relaunch: { started: false, error: 'failed' } }, { native: { elevated: true } }]) {
+    const ctx = harness({ settings: { uac: true }, ...options });ctx.start();await until(() => ctx.api.isReady());
+    assert.deepEqual(ctx.sessions, [{ directory: '/mock/browser' }]);
+    for (const win of ctx.windows) assert.equal(win.config.webPreferences.session, ctx.sessions[0]);
+    assert.equal(ctx.effects.includes('relaunch'), !options.native);
+  }
+});
+
+test('a replacement never opens a profile still held by a running instance', async () => {
+  const ctx = harness({ args: ['--slate-handoff-pipe=mock', '--slate-handoff-token=mock'], parentAlive: pid => pid === 99 });
+  ctx.start();await until(() => ctx.effects.some(effect => effect[0] === 'exit'));
+  assert.deepEqual(ctx.sessions, []);
+  assert.equal(ctx.windows.every(win => win.isDestroyed()), true);
+  assert.deepEqual(ctx.effects, [['exit', 1]]);
+});
+
 test('preview identity survives URL edits and replacement persistent windows lose preview authority', async () => {
-  const ctx = harness({ args: ['--slate-handoff-pipe=mock', '--slate-handoff-token=mock', '--slate-handoff-parent-pid=99'], delayedWindows: true });
+  const ctx = harness({ args: ['--slate-handoff-pipe=mock', '--slate-handoff-token=mock'], delayedWindows: true });
   ctx.start();await until(() => ctx.windows.length === 2);
   const preview = ctx.windows[0];
   for (const suffix of ['', '?slatePreview=false', '?slateRole=main']) {

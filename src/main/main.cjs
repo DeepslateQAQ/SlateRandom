@@ -53,12 +53,16 @@ app.setPath('userData', directory);
 const persistentSessionPath = dataLocation.browserDirectory;
 try { fs.mkdirSync(persistentSessionPath, { recursive: true }); }
 catch (error) { bootstrapError ||= error; }
-// Chromium may initialize its default profile before the first BrowserWindow.
-// Keep even that profile separate until the original browser has fully exited.
-if (flag('--slate-handoff-pipe') && flag('--slate-handoff-token')) {
-  app.setPath('sessionData', fs.mkdtempSync(path.join(os.tmpdir(), 'SlateRandom-handoff-')));
-} else app.setPath('sessionData', persistentSessionPath);
 const store = createSettingsStore(app.getPath('userData'));
+let settings = store.settings, autostart = null;
+const childPipe = flag('--slate-handoff-pipe'), childToken = flag('--slate-handoff-token');
+const handoffChild = childPipe && childToken ? connectChildHandoff({ pipe: childPipe, token: childToken }) : null;
+const requestUac = settings.uac && (process.argv.includes('--slate-startup') || settings.manualElevation === 'uac');
+const mayRelaunch = !qaMode && !handoffChild && !process.argv.includes('--slate-relaunched') && (requestUac || settings.uiAccess);
+// Chromium can open its default profile before the first window. Keep both
+// sides of a cold launch off the real profile until the handoff is decided.
+const deferProfile = mayRelaunch || Boolean(handoffChild);
+app.setPath('sessionData', deferProfile ? fs.mkdtempSync(path.join(os.tmpdir(), 'SlateRandom-handoff-')) : persistentSessionPath);
 const portableStore = createPortableStore({ directory });
 const edgeTts = createEdgeTtsService({ cacheDirectory: path.join(directory, 'cache', 'tts') });
 const engine = require('../shared/domain/engine.js');
@@ -67,7 +71,7 @@ const engine = require('../shared/domain/engine.js');
 // The explicit software option remains available for driver troubleshooting.
 const softwareRendering = flag('--slate-renderer') === 'software';
 if (softwareRendering) app.disableHardwareAcceleration();
-else if (store.settings.uiAccess) app.commandLine.appendSwitch('disable-direct-composition');
+else if (settings.uiAccess) app.commandLine.appendSwitch('disable-direct-composition');
 const log = createNativeLog(app.getPath('userData'));
 const helperPath = app.isPackaged ? path.join(process.resourcesPath, 'windows', 'SlateRandom.Privileges.exe') : path.join(root, 'build/windows/SlateRandom.Privileges.exe');
 const launchArgs = app.isPackaged ? [] : [appEntry];
@@ -88,9 +92,6 @@ if (qaData) {
   if (process.argv.some(value => value.startsWith('--enable-logging'))) launchArgs.push('--enable-logging=file');
 }
 const privilege = createPrivilegeService({ helperPath, executable: process.execPath, baseArgs: launchArgs, workingDirectory: nativeWorkingDirectory });
-const childPipe = flag('--slate-handoff-pipe'), childToken = flag('--slate-handoff-token');
-const handoffChild = childPipe && childToken ? connectChildHandoff({ pipe: childPipe, token: childToken }) : null;
-const handoffParentPid = Number(flag('--slate-handoff-parent-pid'));
 const protocolRegistration = createProtocolRegistration({
   store,
   registry: process.platform === 'win32' ? createWindowsProtocolRegistry({ executable: process.execPath, baseArgs: launchArgs }) : null,
@@ -103,7 +104,6 @@ let quitting = false, pendingSettings = false, opacityRun = 0, ballRun = 0, nati
 let renderingSession = null, handoffAccepted = false;
 let tray = null, trayMenu = null, mainConfirming = false;
 let zOrderKeeper = null;
-let settings = store.settings, autostart = null;
 // Portable data still unavailable at a mutating step means the renderer shows
 // its recovery surface, so the launch must not claim a first run then.
 const onboardingPendingAtLaunch = (() => {
@@ -247,9 +247,12 @@ function applyBallShape(win) {
 async function replaceInstance(uiAccess, showMain, protocolDraw = false, appCommand = null) {
   let handoff;
   try {
-    handoff = await createParentHandoff({ releaseLock: () => app.releaseSingleInstanceLock(), acquireLock: () => app.requestSingleInstanceLock() });
+    handoff = await createParentHandoff({
+      profileUnused: deferProfile && !renderingSession,
+      releaseLock: () => app.releaseSingleInstanceLock(), acquireLock: () => app.requestSingleInstanceLock()
+    });
     log('relaunch-requested', { uiAccess, showMain });
-    const args = [...launchArgs, '--slate-relaunched', ...handoff.args, '--slate-handoff-parent-pid=' + process.pid];
+    const args = [...launchArgs, '--slate-relaunched', ...handoff.args];
     if (showMain) args.push('--slate-show-main');
     // The child cannot see what the parent already consumed, so an outstanding
     // protocol intent travels as a re-encoded command, never as a raw URL.
@@ -279,9 +282,8 @@ async function start() {
   autostart = createAutostartService({ app, helperPath, executable: process.execPath, baseArgs: launchArgs, userData: app.getPath('userData') });
   // Compatibility mode is configured by the user in Windows, never claimed here.
   // Login launches retain their independent UAC/task preference.
-  const requestUac = process.argv.includes('--slate-startup') || settings.manualElevation === 'uac';
-  const needsPrivilege = (settings.uac && requestUac && !native.elevated && !native.uiAccess) || (settings.uiAccess && !native.uiAccess);
-  if (!qaMode && needsPrivilege && !process.argv.includes('--slate-relaunched')) {
+  const needsPrivilege = (requestUac && !native.elevated && !native.uiAccess) || (settings.uiAccess && !native.uiAccess);
+  if (mayRelaunch && needsPrivilege) {
     const result = await replaceInstance(settings.uiAccess, showMainRequested, Boolean(pendingExternalDraw), pendingAppQueue[0] || null);
     if (result.started) { log('relaunch-parent-exit');quitting = true;app.quit();return; }
     nativeError = result.cancelled ? 'UAC 授权已取消，当前使用普通置顶。' : result.error;
@@ -321,9 +323,9 @@ async function start() {
   const ballDisplay = screen.getDisplayNearestPoint(initial);
   const position = G.snapBall({ ...initial, width: G.BALL_SIZE, height: G.BALL_SIZE }, ballDisplay.workArea);
   snap = position.snap;
-  // A replacement must not open the original Chromium storage while the old
-  // browser still owns its LevelDB/IndexedDB locks. Its first render uses an
-  // in-memory session; the persistent session is created after the old PID exits.
+  // If elevation was cancelled, failed or already granted, this process owns
+  // the profile. A replacement instead starts with read-only preview windows.
+  if (mayRelaunch) renderingSession = session.fromPath(persistentSessionPath);
   main = createWindow('main', G.mainBounds(ballDisplay.workArea), Boolean(handoffChild));
   ball = createWindow('ball', position.bounds, Boolean(handoffChild));
   registerIpc();
@@ -349,18 +351,21 @@ async function start() {
     log('windows-visible', { main: main.isVisible(), ball: ball.isVisible() }); broadcast();
   };
   if (handoffChild) {
-    if (!Number.isSafeInteger(handoffParentPid) || handoffParentPid <= 0 || handoffParentPid === process.pid) throw Error('The original handoff process ID is invalid.');
     for (const win of [main, ball]) await win.webContents.executeJavaScript('document.body.inert = true');
-    await handoffChild.handover({ acquireLock: () => app.requestSingleInstanceLock(), show: showWindows });
+    const { profileOwnerPid } = await handoffChild.handover({ acquireLock: () => app.requestSingleInstanceLock(), show: showWindows });
     handoffAccepted = true;
-    const deadline = Date.now() + 10000;
-    while (true) {
-      try { process.kill(handoffParentPid, 0); }
-      catch (error) { if (error.code === 'ESRCH') break; throw error; }
-      if (Date.now() >= deadline) throw Error('The original instance has not released its browser storage.');
-      await new Promise(resolve => setTimeout(resolve, 35));
+    // A replacement requested from Settings must wait for the live database
+    // owner. A cold launcher never opened the database, even if it exits slowly.
+    if (profileOwnerPid !== null) {
+      const deadline = Date.now() + 10000;
+      while (true) {
+        try { process.kill(profileOwnerPid, 0); }
+        catch (error) { if (error.code === 'ESRCH') break; throw error; }
+        if (Date.now() >= deadline) throw Error('原进程仍未退出，为保护数据，已停止打开浏览器存储。');
+        await new Promise(resolve => setTimeout(resolve, 35));
+      }
+      log('profile-released', { parentPid: profileOwnerPid });
     }
-    log('profile-released', { parentPid: handoffParentPid });
     renderingSession = session.fromPath(persistentSessionPath);
     const previewMain = main, previewBall = ball;
     windowsReady = false;

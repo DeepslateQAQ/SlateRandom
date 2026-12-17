@@ -83,6 +83,7 @@ async function createParentHandoff(options = {}) {
   const timeoutMs = checkedTimeout(options.timeoutMs, DEFAULT_TIMEOUT);
   const recoveryTimeoutMs = checkedTimeout(options.recoveryTimeoutMs, 2500);
   if (typeof options.releaseLock !== 'function' || typeof options.acquireLock !== 'function') throw TypeError('Parent handoff requires releaseLock and acquireLock callbacks.');
+  const profileOwnerPid = options.profileUnused === true ? null : process.pid;
   const token = crypto.randomBytes(32).toString('hex');
   const identifier = crypto.randomBytes(16).toString('hex');
   const pipe = process.platform === 'win32' ? '\\\\.\\pipe\\slate-random-' + identifier : path.join(os.tmpdir(), 'slate-random-' + identifier + '.sock');
@@ -208,7 +209,7 @@ async function createParentHandoff(options = {}) {
       if (await releasePromise === false) throw problem('HANDOFF_RELEASE_FAILED', 'The original instance could not release its application lock.');
       if (stopped) return;
       phase = 'awaiting-shown';
-      await writeMessage(peer, { type: 'commit', token, processId: readyPid });
+      await writeMessage(peer, { type: 'commit', token, processId: readyPid, profileOwnerPid });
     } catch (cause) {
       await fail(cause instanceof HandoffError ? cause : problem('HANDOFF_RELEASE_FAILED', 'Unable to commit the replacement instance: ' + errorText(cause), cause));
     }
@@ -301,6 +302,7 @@ function connectChildHandoff(options = {}) {
       });
       socket.on('error', cause => { void fail(problem('HANDOFF_CONNECTION_FAILED', 'Unable to contact the original instance: ' + errorText(cause), cause)); });
       socket.on('close', () => { if (!stopped) void fail(problem('HANDOFF_DISCONNECTED', 'The original instance disconnected before accepting the replacement windows.')); });
+      let profileOwnerPid;
       readMessages(socket, message => {
         if (stopped || phase === 'failed') return;
         if (message.type === 'abort') {
@@ -309,8 +311,12 @@ function connectChildHandoff(options = {}) {
         }
         if (!sameToken(message.token, options.token) || message.processId !== processId) return void fail(problem('HANDOFF_AUTH', 'The original instance returned invalid handoff credentials.'), true);
         if (Date.now() >= deadline) return void fail(problem('HANDOFF_TIMEOUT', 'The original instance replied after the handoff deadline.'), true);
-        if (message.type === 'accepted' && phase === 'awaiting-acceptance') return finish(null, { processId, shown: true });
+        if (message.type === 'accepted' && phase === 'awaiting-acceptance') return finish(null, { processId, shown: true, profileOwnerPid });
         if (message.type !== 'commit' || phase !== 'awaiting-commit') return void fail(problem('HANDOFF_PROTOCOL', 'The original instance sent a handoff message out of order.'), true);
+        profileOwnerPid = message.profileOwnerPid;
+        if (profileOwnerPid !== null && (!validPid(profileOwnerPid) || profileOwnerPid === processId)) {
+          return void fail(problem('HANDOFF_PROTOCOL', 'The original instance reported an invalid browser profile owner.'), true);
+        }
         phase = 'showing';
         void (async () => {
           try {
