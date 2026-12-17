@@ -18,23 +18,23 @@ jobs:
         arch: [x64, arm64]
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Archive corresponding source
         if: matrix.arch == 'x64'
         run: git archive --format=zip --prefix=SlateRandom-source/ --output=SlateRandom-source.zip HEAD
       - name: Upload source ZIP
         if: matrix.arch == 'x64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: SlateRandom-source
           path: SlateRandom-source.zip
           if-no-files-found: error
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.21.0
       - name: Enable pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 12.11.2
       - name: Install dependencies
@@ -45,19 +45,28 @@ jobs:
         run: pnpm build
       - name: Build Windows package
         run: pnpm desktop:build -- --arch=${{ matrix.arch }}
+      - name: Test portable OTA installation and rollback
+        if: matrix.arch == 'x64'
+        shell: powershell
+        run: |
+          $zip = (Get-ChildItem -Path release/SlateRandom-*-windows-x64.zip).FullName
+          ./tests/native/windows/verify-updater.ps1 -Updater ./build/windows/SlateRandom.Updater.exe -ReleaseZip $zip
+      - name: Verify packaged desktop and update bridge
+        if: matrix.arch == 'x64'
+        run: node tests/integration/qa-packaged.mjs
       - name: Rename Lite artifact
         if: matrix.arch == 'x64'
         shell: pwsh
         run: Copy-Item dist/index.html SlateRandom-Lite.html
       - name: Upload Windows ZIP
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: SlateRandom-windows-${{ matrix.arch }}
           path: release/SlateRandom-*-windows-${{ matrix.arch }}.zip
           if-no-files-found: error
       - name: Upload Lite HTML
         if: matrix.arch == 'x64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: SlateRandom-Lite
           path: SlateRandom-Lite.html
@@ -71,27 +80,36 @@ jobs:
       contents: write
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.21.0
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
           merge-multiple: true
-      - name: Compose release notes
+      - name: Sign update manifest and compose release notes
         id: notes
+        env:
+          SLATERANDOM_OTA_SIGNING_KEY: ${{ secrets.SLATERANDOM_OTA_SIGNING_KEY }}
         run: |
-          node scripts/release-notes.mjs --tag "$GITHUB_REF_NAME" --assets release-assets --out release-notes.md
+          node scripts/release-notes.mjs --tag "$GITHUB_REF_NAME" --assets release-assets --out release-notes.md --sign
           echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - name: Attach release assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           name: SlateRandom 岩选 ${{ steps.notes.outputs.version }}
           body_path: release-notes.md
+          overwrite_files: true
           fail_on_unmatched_files: true
           files: |
             release-assets/SlateRandom-*-windows-x64.zip
             release-assets/SlateRandom-*-windows-arm64.zip
             release-assets/SlateRandom-Lite.html
+            release-assets/latest.json
             release-assets/SlateRandom-source.zip
